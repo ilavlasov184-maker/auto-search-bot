@@ -31,8 +31,10 @@ async def chat(data: Message):
 
         return {"answer": response.output_text}
 
-    except Exception:
+       except Exception:
+        import logging
+        logging.exception("Ошибка OpenAI API")
         raise HTTPException(
             status_code=500,
-            detail="Ошибка обработки запроса"
+            detail="Ошибка обработки запроса. Проверьте журналы сервера."
         )
