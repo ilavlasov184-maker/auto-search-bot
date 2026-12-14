@@ -9,28 +9,28 @@ from openai import AsyncOpenAI
 logging.basicConfig(level=logging.INFO)
 
 app = FastAPI()
+
 @app.get("/test-avito")
 async def test_avito():
-    import os
-    import httpx
+    api_key = os.environ["APISH_KEY"]
 
-    api_key = os.environ["REEF_API_KEY"]
-
-    async with httpx.AsyncClient(timeout=60) as client:
-        response = await client.post(
-            "https://api.reefapi.com/avito/v1/cars/search",
+    async with httpx.AsyncClient(timeout=120) as client:
+        response = await client.get(
+            "https://api.api.sh/avito/v1/search",
             headers={
-                "x-api-key": api_key,
-                "content-type": "application/json"
+                "x-api-key": api_key
             },
-            json={
-                "make": "toyota",
+            params={
+                "q": "Toyota",
                 "location": "moskva",
+                "category": "avtomobili",
                 "page": 1
             }
         )
 
+    response.raise_for_status()
     return response.json()
+
 client = AsyncOpenAI(
     api_key=os.environ["GROQ_API_KEY"],
     base_url="https://api.groq.com/openai/v1"
