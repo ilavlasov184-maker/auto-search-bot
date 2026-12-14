@@ -1,3 +1,4 @@
+
 import os
 import logging
 import json
@@ -25,22 +26,17 @@ async def chat(request: Request):
     try:
         data = await request.json()
 
-        # Временно изучаем структуру запроса PuzzleBot
-        safe_data = {
-            key: ("<текст сообщения скрыт>" if key.lower() in
-                  ["message", "text"] else value)
-            for key, value in data.items()
-        }
-        logging.info("PUZZLEBOT DATA: %s", json.dumps(
-            safe_data, ensure_ascii=False
-        ))
+        logging.info(
+            "PUZZLEBOT DATA: %s",
+            json.dumps(data, ensure_ascii=False)
+        )
 
         message = data.get("message") or data.get("text")
 
         if not message:
             raise HTTPException(
                 status_code=400,
-                detail="В запросе не найден текст сообщения"
+                detail="Не найден текст сообщения"
             )
 
         response = await client.responses.create(
@@ -64,6 +60,4 @@ async def chat(request: Request):
         raise HTTPException(
             status_code=500,
             detail="Ошибка обработки запроса"
-        )
-            detail="Ошибка обработки запроса. Проверьте журналы сервера."
         )
