@@ -10,7 +10,8 @@ logging.basicConfig(level=logging.INFO)
 app = FastAPI()
 
 client = AsyncOpenAI(
-    api_key=os.environ["OPENAI_API_KEY"]
+    api_key=os.environ["GROQ_API_KEY"],
+    base_url="https://api.groq.com/openai/v1"
 )
 
 
@@ -27,14 +28,13 @@ async def health():
 async def chat(data: Message):
     try:
         response = await client.responses.create(
-            model=os.getenv("OPENAI_MODEL", "gpt-4.1-mini"),
+            model="openai/gpt-oss-20b",
             instructions=(
-                "Ты дружелюбный ИИ-консультант "
-                "по подбору автомобилей. "
-                "Помогай выбирать японские, "
-                "корейские и отечественные машины. "
-                "Уточняй бюджет, год и город. "
-                "Не выдумывай реальные объявления."
+                "Ты дружелюбный ИИ-консультант по подбору автомобилей. "
+                "Помогай выбирать японские, корейские и отечественные машины. "
+                "Уточняй бюджет, год выпуска и город. "
+                "Не выдумывай реальные объявления. "
+                "Отвечай на русском языке."
             ),
             input=data.message
         )
@@ -42,7 +42,7 @@ async def chat(data: Message):
         return {"answer": response.output_text}
 
     except Exception:
-        logging.exception("Ошибка OpenAI API")
+        logging.exception("Ошибка Groq API")
         raise HTTPException(
             status_code=500,
             detail="Ошибка обработки запроса. Проверьте журналы сервера."
