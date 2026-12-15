@@ -1,6 +1,7 @@
 
 import os
 import re
+import json
 import logging
 import httpx
 import asyncpg
@@ -22,7 +23,7 @@ QUESTIONS = {
     "budget": "Какой максимальный бюджет? Например: 1 500 000 рублей.",
     "year": "Какой год выпуска подходит? Например: от 2018 до 2023.",
     "mileage": "Какой максимальный пробег допустим? Например: до 100 000 км.",
-    "city": "В каком городе искать автомобиль? Можно указать любой город России."
+    "city": "В каком городе искать автомобиль?"
 }
 
 NEXT_FIELDS = {
@@ -50,7 +51,6 @@ async def lifespan(app: FastAPI):
         """)
 
     yield
-
     await db_pool.close()
 
 
@@ -71,11 +71,16 @@ async def telegram_request(method, payload):
         return result
 
 
-async def send_message(chat_id, text):
-    await telegram_request("sendMessage", {
+async def send_message(chat_id, text, reply_markup=None):
+    payload = {
         "chat_id": chat_id,
         "text": text
-    })
+    }
+
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+
+    await telegram_request("sendMessage", payload)
 
 
 async def get_user_state(user_id):
@@ -89,7 +94,7 @@ async def get_user_state(user_id):
         saved_data = row["data"]
 
         if isinstance(saved_data, str):
-            saved_data = __import__("json").loads(saved_data)
+            saved_data = json.loads(saved_data)
 
         return row["step"], saved_data
 
@@ -103,7 +108,7 @@ async def save_user_state(user_id, step, data):
             VALUES ($1, $2, $3::jsonb)
             ON CONFLICT (user_id)
             DO UPDATE SET step = $2, data = $3::jsonb
-        """, user_id, step, __import__("json").dumps(data, ensure_ascii=False))
+        """, user_id, step, json.dumps(data, ensure_ascii=False))
 
 
 async def delete_user_state(user_id):
@@ -150,7 +155,6 @@ def city_slug(city):
     return re.sub(r"[^a-z0-9]+", "-", result).strip("-")
 
 
-
 async def search_avito(data, page=1):
     query = f"{data['brand']} {data['model']}".strip()
 
@@ -165,7 +169,6 @@ async def search_avito(data, page=1):
     if max_price:
         params["price_max"] = max_price
 
-    # Год выпуска
     year = data.get("year", "").strip()
     years = re.findall(r"\d{4}", year)
 
@@ -174,7 +177,6 @@ async def search_avito(data, page=1):
     elif len(years) == 1:
         params["params[164669]"] = years[0]
 
-    # Максимальный пробег
     mileage = data.get("mileage", "").strip()
     numbers = re.findall(r"\d+", mileage)
 
@@ -201,12 +203,11 @@ async def show_listings(chat_id, data, page=1):
     if not listings:
         await send_message(
             chat_id,
-            "По этим параметрам объявления не найдены. "
-            "Попробуйте изменить город или бюджет."
+            "Объявлений на этой странице больше нет."
         )
         return
 
-       if page == 1:
+    if page == 1:
         await send_message(
             chat_id,
             f"Нашёл {result.get('total', len(listings))} объявлений. "
@@ -215,10 +216,8 @@ async def show_listings(chat_id, data, page=1):
     else:
         await send_message(
             chat_id,
-            f"Страница {page}. Показываю следующие {len(listings[:5])} объявлений:"
+            f"Страница {page}. Показываю следующие {min(5, len(listings))} объявлений:"
         )
-
-    for item in listings[:5]:
 
     for item in listings[:5]:
         title = item.get("title", "Автомобиль")
@@ -253,6 +252,21 @@ async def show_listings(chat_id, data, page=1):
 
         await send_message(chat_id, caption)
 
+    keyboard = {
+        "inline_keyboard": [[
+            {
+                "text": "Показать ещё объявления",
+                "callback_data": f"more:{page + 1}"
+            }
+        ]]
+    }
+
+    await send_message(
+        chat_id,
+        "Хотите посмотреть следующие объявления?",
+        reply_markup=keyboard
+    )
+
 
 @app.get("/health")
 async def health():
@@ -274,9 +288,36 @@ async def chat(request: Request):
     try:
         data = await request.json()
 
-        message = data.get("message") or data.get("text")
         user = data.get("user") or {}
         chat_id = user.get("id")
+
+        # Обработка нажатия кнопки
+        callback = data.get("callback_query")
+
+        if callback:
+            callback_data = callback.get("data", "")
+            callback_user = callback.get("from") or {}
+            chat_id = callback_user.get("id")
+
+            if callback_data.startswith("more:") and chat_id:
+                page = int(callback_data.split(":")[1])
+                _, answers = await get_user_state(chat_id)
+
+                if not answers or "city" not in answers:
+                    await send_message(
+                        chat_id,
+                        "Поиск не найден. Отправьте /start, чтобы начать заново."
+                    )
+                    return {"ok": True}
+
+                await telegram_request("answerCallbackQuery", {
+                    "callback_query_id": callback["id"]
+                })
+
+                await show_listings(chat_id, answers, page=page)
+                return {"ok": True}
+
+        message = data.get("message") or data.get("text")
 
         if not message or not chat_id:
             raise HTTPException(
@@ -313,11 +354,14 @@ async def chat(request: Request):
         answers[step] = message
 
         if step == "city":
-            await delete_user_state(chat_id)
-            await send_message(chat_id, "Ищу подходящие объявления. Подожди немного...")
+            await save_user_state(chat_id, "results", answers)
+            await send_message(
+                chat_id,
+                "Ищу подходящие объявления. Подожди немного..."
+            )
 
             try:
-                await show_listings(chat_id, answers)
+                await show_listings(chat_id, answers, page=1)
             except Exception:
                 logging.exception("Ошибка поиска Avito")
                 await send_message(
@@ -325,10 +369,6 @@ async def chat(request: Request):
                     "Не удалось выполнить поиск. Попробуй позже."
                 )
 
-            await send_message(
-                chat_id,
-                "Чтобы начать новый подбор, отправь /start."
-            )
             return {"ok": True}
 
         next_step = NEXT_FIELDS[step]
