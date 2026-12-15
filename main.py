@@ -63,6 +63,7 @@ async def telegram_request(method, payload):
     async with httpx.AsyncClient(timeout=30) as client:
         response = await client.post(url, json=payload)
         response.raise_for_status()
+
         result = response.json()
 
         if not result.get("ok"):
@@ -156,7 +157,10 @@ def city_slug(city):
 
 
 async def search_avito(data, page=1):
-    query = f"{data['brand']} {data['model']}".strip()
+    brand = data.get("brand", "").strip()
+    model = data.get("model", "").strip()
+
+    query = " ".join(dict.fromkeys([brand, model]))
 
     params = {
         "q": query,
@@ -166,6 +170,7 @@ async def search_avito(data, page=1):
     }
 
     max_price = parse_max_price(data.get("budget", ""))
+
     if max_price:
         params["price_max"] = max_price
 
@@ -193,7 +198,16 @@ async def search_avito(data, page=1):
         )
 
     response.raise_for_status()
-    return response.json()
+
+    result = response.json()
+
+    logging.info(
+        "Avito response: total=%s count=%s",
+        result.get("total"),
+        result.get("count")
+    )
+
+    return result
 
 
 async def show_listings(chat_id, data, page=1):
@@ -203,7 +217,7 @@ async def show_listings(chat_id, data, page=1):
     if not listings:
         await send_message(
             chat_id,
-            "Объявлений на этой странице больше нет."
+            "На этой странице больше нет объявлений."
         )
         return
 
@@ -216,7 +230,7 @@ async def show_listings(chat_id, data, page=1):
     else:
         await send_message(
             chat_id,
-            f"Страница {page}. Показываю следующие {min(5, len(listings))} объявлений:"
+            f"Страница {page}. Показываю следующие объявления:"
         )
 
     for item in listings[:5]:
@@ -263,7 +277,7 @@ async def show_listings(chat_id, data, page=1):
 
     await send_message(
         chat_id,
-        "Хотите посмотреть следующие объявления?",
+        "Посмотреть следующие объявления?",
         reply_markup=keyboard
     )
 
@@ -288,10 +302,7 @@ async def chat(request: Request):
     try:
         data = await request.json()
 
-        user = data.get("user") or {}
-        chat_id = user.get("id")
-
-        # Обработка нажатия кнопки
+        # Обработка нажатия inline-кнопки
         callback = data.get("callback_query")
 
         if callback:
@@ -300,13 +311,17 @@ async def chat(request: Request):
             chat_id = callback_user.get("id")
 
             if callback_data.startswith("more:") and chat_id:
-                page = int(callback_data.split(":")[1])
-                _, answers = await get_user_state(chat_id)
+                try:
+                    page = int(callback_data.split(":")[1])
+                except (ValueError, IndexError):
+                    return {"ok": False}
 
-                if not answers or "city" not in answers:
+                step, answers = await get_user_state(chat_id)
+
+                if step != "results":
                     await send_message(
                         chat_id,
-                        "Поиск не найден. Отправьте /start, чтобы начать заново."
+                        "Поиск не найден. Отправьте /start."
                     )
                     return {"ok": True}
 
@@ -318,6 +333,8 @@ async def chat(request: Request):
                 return {"ok": True}
 
         message = data.get("message") or data.get("text")
+        user = data.get("user") or {}
+        chat_id = user.get("id")
 
         if not message or not chat_id:
             raise HTTPException(
@@ -333,28 +350,41 @@ async def chat(request: Request):
         if message.lower() in ["/start", "/reset", "начать заново"]:
             await delete_user_state(chat_id)
             await save_user_state(chat_id, "brand", {})
+
             await send_message(
                 chat_id,
                 "Привет! Я помогу подобрать автомобиль по объявлениям Avito.\n\n"
                 + QUESTIONS["brand"]
             )
+
             return {"ok": True}
 
         step, answers = await get_user_state(chat_id)
 
+        if step == "results":
+            await send_message(
+                chat_id,
+                "Нажми «Показать ещё объявления» "
+                "или отправь /start для нового поиска."
+            )
+            return {"ok": True}
+
         if not step:
             await save_user_state(chat_id, "brand", {})
+
             await send_message(
                 chat_id,
                 "Привет! Давай подберём автомобиль.\n\n"
                 + QUESTIONS["brand"]
             )
+
             return {"ok": True}
 
         answers[step] = message
 
         if step == "city":
             await save_user_state(chat_id, "results", answers)
+
             await send_message(
                 chat_id,
                 "Ищу подходящие объявления. Подожди немного..."
@@ -364,6 +394,7 @@ async def chat(request: Request):
                 await show_listings(chat_id, answers, page=1)
             except Exception:
                 logging.exception("Ошибка поиска Avito")
+
                 await send_message(
                     chat_id,
                     "Не удалось выполнить поиск. Попробуй позже."
@@ -372,6 +403,7 @@ async def chat(request: Request):
             return {"ok": True}
 
         next_step = NEXT_FIELDS[step]
+
         await save_user_state(chat_id, next_step, answers)
         await send_message(chat_id, QUESTIONS[next_step])
 
@@ -379,8 +411,10 @@ async def chat(request: Request):
 
     except HTTPException:
         raise
+
     except Exception:
         logging.exception("Ошибка обработки сообщения")
+
         raise HTTPException(
             status_code=500,
             detail="Ошибка обработки сообщения"
