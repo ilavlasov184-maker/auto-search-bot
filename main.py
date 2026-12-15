@@ -86,7 +86,12 @@ async def get_user_state(user_id):
         )
 
     if row:
-        return row["step"], dict(row["data"])
+        saved_data = row["data"]
+
+        if isinstance(saved_data, str):
+            saved_data = __import__("json").loads(saved_data)
+
+        return row["step"], saved_data
 
     return None, {}
 
