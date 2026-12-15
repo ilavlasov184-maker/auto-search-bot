@@ -1,111 +1,95 @@
-@app.get("/test-avito")
-async def test_avito():
-    return await search_avito({
-        "brand": "Toyota",
-        "model": "",
-        "city": "Москва",
-        "budget": ""
-    })
+import os
+import re
+import json
+import logging
+import httpx
+import asyncpg
+
+from fastapi import FastAPI, Request, HTTPException
+from contextlib import asynccontextmanager
+
+logging.basicConfig(level=logging.INFO)
+
+TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
+APISH_KEY = os.environ["APISH_KEY"]
+DATABASE_URL = os.environ["DATABASE_URL"]
+
+db_pool = None
+
+QUESTIONS = {
+    "brand": "Какую марку автомобиля ищем? Например, Toyota, Kia, Hyundai или Lada.",
+    "model": "Какую модель рассматриваем?",
+    "budget": "Какой максимальный бюджет? Например: 1 500 000 рублей.",
+    "year": "Какой год выпуска подходит? Например: от 2018 до 2023.",
+    "mileage": "Какой максимальный пробег допустим? Например: до 100 000 км.",
+    "city": "В каком городе искать автомобиль?"
+}
+
+NEXT_FIELDS = {
+    "brand": "model",
+    "model": "budget",
+    "budget": "year",
+    "year": "mileage",
+    "mileage": "city"
+}
 
 
-@app.post("/chat")
-async def chat(request: Request):
-    try:
-        data = await request.json()
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global db_pool
 
-        # PuzzleBot передаёт обычные сообщения через подписку
-        # «Любое сообщение». Для продолжения поиска используется /more.
-        message = data.get("message") or data.get("text")
-        user = data.get("user") or {}
-        chat_id = user.get("id")
+    db_pool = await asyncpg.create_pool(DATABASE_URL)
 
-        if not message or not chat_id:
-            raise HTTPException(
-                status_code=400,
-                detail="Не найден текст сообщения или ID пользователя"
+    async with db_pool.acquire() as conn:
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS user_search (
+                user_id BIGINT PRIMARY KEY,
+                step TEXT NOT NULL,
+                data JSONB NOT NULL DEFAULT '{}'::jsonb
             )
+        """)
 
-        if user.get("is_bot"):
-            return {"ok": True, "skipped": "bot message"}
+    yield
+    await db_pool.close()
 
-        message = str(message).strip()
-        command = message.lower()
 
-        if command in ["/start", "/reset", "начать заново"]:
-            await delete_user_state(chat_id)
-            await save_user_state(chat_id, "brand", {})
+app = FastAPI(lifespan=lifespan)
 
-            await send_message(
-                chat_id,
-                "Привет! Я помогу подобрать автомобиль по объявлениям Avito.\n\n"
-                + QUESTIONS["brand"]
-            )
-            return {"ok": True}
 
-        step, answers = await get_user_state(chat_id)
+async def telegram_request(method, payload):
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/{method}"
 
-        # Показ следующей страницы объявлений
-        if step == "results":
-            if command in ["/more", "показать ещё", "показать еще"]:
-                current_page = int(answers.get("page", 1))
-                next_page = current_page + 1
+    async with httpx.AsyncClient(timeout=30) as client:
+        response = await client.post(url, json=payload)
+        response.raise_for_status()
 
-                answers["page"] = next_page
-                await save_user_state(chat_id, "results", answers)
-                await show_listings(chat_id, answers, page=next_page)
-            else:
-                await send_message(
-                    chat_id,
-                    "Поиск уже выполнен. Отправь /more, чтобы посмотреть "
-                    "следующие объявления, или /start для нового поиска."
-                )
+        result = response.json()
 
-            return {"ok": True}
+        if not result.get("ok"):
+            raise Exception("Telegram API error")
 
-        if not step:
-            await save_user_state(chat_id, "brand", {})
-            await send_message(
-                chat_id,
-                "Привет! Давай подберём автомобиль.\n\n"
-                + QUESTIONS["brand"]
-            )
-            return {"ok": True}
+        return result
 
-        answers[step] = message
 
-        if step == "city":
-            answers["page"] = 1
-            await save_user_state(chat_id, "results", answers)
+async def send_message(chat_id, text):
+    payload = {
+        "chat_id": chat_id,
+        "text": text
+    }
+    await telegram_request("sendMessage", payload)
 
-            await send_message(
-                chat_id,
-                "Ищу подходящие объявления. Подожди немного..."
-            )
 
-            try:
-                await show_listings(chat_id, answers, page=1)
-            except Exception:
-                logging.exception("Ошибка поиска Avito")
-                await send_message(
-                    chat_id,
-                    "Не удалось выполнить поиск. Попробуй позже."
-                )
-
-            return {"ok": True}
-
-        next_step = NEXT_FIELDS[step]
-
-        await save_user_state(chat_id, next_step, answers)
-        await send_message(chat_id, QUESTIONS[next_step])
-
-        return {"ok": True}
-
-    except HTTPException:
-        raise
-
-    except Exception:
-        logging.exception("Ошибка обработки сообщения")
-        raise HTTPException(
-            status_code=500,
-            detail="Ошибка обработки сообщения"
+async def get_user_state(user_id):
+    async with db_pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT step, data FROM user_search WHERE user_id = $1",
+            user_id
         )
+
+    if row:
+        saved_data = row["data"]
+
+        if isinstance(saved_data, str):
+            saved_data = json.loads(saved_data)
+
+        return row["step"], saved_data
