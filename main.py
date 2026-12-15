@@ -316,7 +316,7 @@ async def chat(request: Request):
                 except (ValueError, IndexError):
                     return {"ok": False}
 
-                step, answers = await get_user_state(chat_id)
+            step, answers = await get_user_state(chat_id)
 
                 if step != "results":
                     await send_message(
