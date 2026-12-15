@@ -361,23 +361,18 @@ async def chat(request: Request):
 
         step, answers = await get_user_state(chat_id)
 
-        if step == "results":
-            await send_message(
-                chat_id,
-                "Нажми «Показать ещё объявления» "
-                "или отправь /start для нового поиска."
-            )
-            return {"ok": True}
-
-        if not step:
-            await save_user_state(chat_id, "brand", {})
-
-            await send_message(
-                chat_id,
-                "Привет! Давай подберём автомобиль.\n\n"
-                + QUESTIONS["brand"]
-            )
-
+                if step == "results":
+            if message.lower() in ["/more", "показать ещё", "показать еще"]:
+                page = answers.get("page", 1) + 1
+                answers["page"] = page
+                await save_user_state(chat_id, "results", answers)
+                await show_listings(chat_id, answers, page=page)
+            else:
+                await send_message(
+                    chat_id,
+                    "Отправь /more, чтобы посмотреть следующие объявления, "
+                    "или /start для нового поиска."
+                )
             return {"ok": True}
 
         answers[step] = message
