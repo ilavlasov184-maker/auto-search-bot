@@ -1,47 +1,241 @@
 
 import os
+import re
 import logging
 import httpx
+import asyncpg
 
 from fastapi import FastAPI, Request, HTTPException
-from openai import AsyncOpenAI
+from contextlib import asynccontextmanager
 
 logging.basicConfig(level=logging.INFO)
 
-app = FastAPI()
+TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
+APISH_KEY = os.environ["APISH_KEY"]
+DATABASE_URL = os.environ["DATABASE_URL"]
 
-@app.get("/test-avito")
-async def test_avito():
-    api_key = os.environ["APISH_KEY"]
+db_pool = None
+
+QUESTIONS = {
+    "brand": "Какую марку автомобиля ищем? Например, Toyota, Kia, Hyundai или Lada.",
+    "model": "Какую модель рассматриваем?",
+    "budget": "Какой максимальный бюджет? Например: 1 500 000 рублей.",
+    "year": "Какой год выпуска подходит? Например: от 2018 до 2023.",
+    "mileage": "Какой максимальный пробег допустим? Например: до 100 000 км.",
+    "city": "В каком городе искать автомобиль? Можно указать любой город России."
+}
+
+NEXT_FIELDS = {
+    "brand": "model",
+    "model": "budget",
+    "budget": "year",
+    "year": "mileage",
+    "mileage": "city"
+}
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global db_pool
+
+    db_pool = await asyncpg.create_pool(DATABASE_URL)
+
+    async with db_pool.acquire() as conn:
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS user_search (
+                user_id BIGINT PRIMARY KEY,
+                step TEXT NOT NULL,
+                data JSONB NOT NULL DEFAULT '{}'::jsonb
+            )
+        """)
+
+    yield
+
+    await db_pool.close()
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+async def telegram_request(method, payload):
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/{method}"
+
+    async with httpx.AsyncClient(timeout=30) as client:
+        response = await client.post(url, json=payload)
+        response.raise_for_status()
+        result = response.json()
+
+        if not result.get("ok"):
+            raise Exception("Telegram API error")
+
+        return result
+
+
+async def send_message(chat_id, text):
+    await telegram_request("sendMessage", {
+        "chat_id": chat_id,
+        "text": text
+    })
+
+
+async def get_user_state(user_id):
+    async with db_pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT step, data FROM user_search WHERE user_id = $1",
+            user_id
+        )
+
+    if row:
+        return row["step"], dict(row["data"])
+
+    return None, {}
+
+
+async def save_user_state(user_id, step, data):
+    async with db_pool.acquire() as conn:
+        await conn.execute("""
+            INSERT INTO user_search (user_id, step, data)
+            VALUES ($1, $2, $3::jsonb)
+            ON CONFLICT (user_id)
+            DO UPDATE SET step = $2, data = $3::jsonb
+        """, user_id, step, __import__("json").dumps(data, ensure_ascii=False))
+
+
+async def delete_user_state(user_id):
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            "DELETE FROM user_search WHERE user_id = $1",
+            user_id
+        )
+
+
+def parse_max_price(value):
+    text = value.lower().replace(" ", "").replace(",", ".")
+    numbers = re.findall(r"\d+(?:\.\d+)?", text)
+
+    if not numbers:
+        return None
+
+    number = float(numbers[-1])
+
+    if "млн" in text or "миллион" in text:
+        number *= 1_000_000
+    elif "тыс" in text or "тысяч" in text:
+        number *= 1_000
+
+    return int(number)
+
+
+def city_slug(city):
+    text = city.lower().strip()
+
+    replacements = {
+        "а": "a", "б": "b", "в": "v", "г": "g",
+        "д": "d", "е": "e", "ё": "e", "ж": "zh",
+        "з": "z", "и": "i", "й": "y", "к": "k",
+        "л": "l", "м": "m", "н": "n", "о": "o",
+        "п": "p", "р": "r", "с": "s", "т": "t",
+        "у": "u", "ф": "f", "х": "kh", "ц": "ts",
+        "ч": "ch", "ш": "sh", "щ": "shch", "ы": "y",
+        "э": "e", "ю": "yu", "я": "ya", "ь": "",
+        "ъ": ""
+    }
+
+    result = "".join(replacements.get(c, c) for c in text)
+    return re.sub(r"[^a-z0-9]+", "-", result).strip("-")
+
+
+async def search_avito(data):
+    query = f"{data['brand']} {data['model']}"
+
+    params = {
+        "q": query,
+        "location": city_slug(data["city"]),
+        "category": "avtomobili",
+        "page": 1
+    }
+
+    max_price = parse_max_price(data["budget"])
+
+    if max_price:
+        params["price_max"] = max_price
 
     async with httpx.AsyncClient(timeout=120) as client:
         response = await client.get(
             "https://api.api.sh/avito/v1/search",
-            headers={
-                "x-api-key": api_key
-            },
-            params={
-                "q": "Toyota",
-                "location": "moskva",
-                "category": "avtomobili",
-                "page": 1
-            }
+            headers={"x-api-key": APISH_KEY},
+            params=params
         )
 
     response.raise_for_status()
     return response.json()
 
-client = AsyncOpenAI(
-    api_key=os.environ["GROQ_API_KEY"],
-    base_url="https://api.groq.com/openai/v1"
-)
 
-TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
+async def show_listings(chat_id, data):
+    result = await search_avito(data)
+    listings = result.get("listings", [])
+
+    if not listings:
+        await send_message(
+            chat_id,
+            "По этим параметрам объявления не найдены. "
+            "Попробуйте изменить город или бюджет."
+        )
+        return
+
+    await send_message(
+        chat_id,
+        f"Нашёл {result.get('total', len(listings))} объявлений. "
+        f"Показываю первые {min(5, len(listings))}:"
+    )
+
+    for item in listings[:5]:
+        title = item.get("title", "Автомобиль")
+        price = item.get("price_text") or item.get("price", "Цена не указана")
+        link = item.get("url", "")
+        description = item.get("description", "")
+
+        caption = (
+            f"{title}\n"
+            f"Цена: {price}\n"
+            f"{description[:350]}\n"
+            f"{link}"
+        )[:1000]
+
+        images = item.get("images") or []
+        photo = None
+
+        if images:
+            first = images[0]
+            photo = first if isinstance(first, str) else first.get("url")
+
+        if photo:
+            try:
+                await telegram_request("sendPhoto", {
+                    "chat_id": chat_id,
+                    "photo": photo,
+                    "caption": caption
+                })
+                continue
+            except Exception:
+                logging.exception("Не удалось отправить фотографию")
+
+        await send_message(chat_id, caption)
 
 
 @app.get("/health")
 async def health():
     return {"status": "ok"}
+
+
+@app.get("/test-avito")
+async def test_avito():
+    return await search_avito({
+        "brand": "Toyota",
+        "model": "",
+        "city": "Москва",
+        "budget": ""
+    })
 
 
 @app.post("/chat")
@@ -62,51 +256,61 @@ async def chat(request: Request):
         if user.get("is_bot"):
             return {"ok": True, "skipped": "bot message"}
 
-        response = await client.responses.create(
-            model="openai/gpt-oss-20b",
-            instructions=(
-                "Ты дружелюбный ИИ-консультант по подбору автомобилей. "
-                "Помогай выбирать японские, корейские и отечественные машины. "
-                "Уточняй бюджет, год выпуска и город. "
-                "Не выдумывай реальные объявления. "
-                "Отвечай на русском языке."
-            ),
-            input=str(message)
-        )
+        message = str(message).strip()
 
-        answer = response.output_text
-
-        telegram_url = (
-            f"https://api.telegram.org/bot"
-            f"{TELEGRAM_BOT_TOKEN}/sendMessage"
-        )
-
-        async with httpx.AsyncClient(timeout=20) as tg:
-            result = await tg.post(
-                telegram_url,
-                json={
-                    "chat_id": chat_id,
-                    "text": answer[:4000]
-                }
+        if message.lower() in ["/start", "/reset", "начать заново"]:
+            await delete_user_state(chat_id)
+            await save_user_state(chat_id, "brand", {})
+            await send_message(
+                chat_id,
+                "Привет! Я помогу подобрать автомобиль по объявлениям Avito.\n\n"
+                + QUESTIONS["brand"]
             )
-            result.raise_for_status()
+            return {"ok": True}
 
-            telegram_result = result.json()
+        step, answers = await get_user_state(chat_id)
 
-            if not telegram_result.get("ok"):
-                logging.error("Telegram API rejected message")
-                raise HTTPException(
-                    status_code=502,
-                    detail="Telegram не принял сообщение"
+        if not step:
+            await save_user_state(chat_id, "brand", {})
+            await send_message(
+                chat_id,
+                "Привет! Давай подберём автомобиль.\n\n"
+                + QUESTIONS["brand"]
+            )
+            return {"ok": True}
+
+        answers[step] = message
+
+        if step == "city":
+            await delete_user_state(chat_id)
+            await send_message(chat_id, "Ищу подходящие объявления. Подожди немного...")
+
+            try:
+                await show_listings(chat_id, answers)
+            except Exception:
+                logging.exception("Ошибка поиска Avito")
+                await send_message(
+                    chat_id,
+                    "Не удалось выполнить поиск. Попробуй позже."
                 )
+
+            await send_message(
+                chat_id,
+                "Чтобы начать новый подбор, отправь /start."
+            )
+            return {"ok": True}
+
+        next_step = NEXT_FIELDS[step]
+        await save_user_state(chat_id, next_step, answers)
+        await send_message(chat_id, QUESTIONS[next_step])
 
         return {"ok": True}
 
     except HTTPException:
         raise
     except Exception:
-        logging.exception("Ошибка обработки запроса")
+        logging.exception("Ошибка обработки сообщения")
         raise HTTPException(
             status_code=500,
-            detail="Ошибка обработки запроса"
+            detail="Ошибка обработки сообщения"
         )
