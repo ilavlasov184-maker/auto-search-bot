@@ -194,8 +194,8 @@ async def search_avito(data, page=1):
     return response.json()
 
 
-async def show_listings(chat_id, data):
-    result = await search_avito(data)
+async def show_listings(chat_id, data, page=1):
+    result = await search_avito(data, page=page)
     listings = result.get("listings", [])
 
     if not listings:
