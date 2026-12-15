@@ -150,8 +150,9 @@ def city_slug(city):
     return re.sub(r"[^a-z0-9]+", "-", result).strip("-")
 
 
+
 async def search_avito(data):
-    query = f"{data['brand']} {data['model']}"
+    query = f"{data['brand']} {data['model']}".strip()
 
     params = {
         "q": query,
@@ -160,10 +161,27 @@ async def search_avito(data):
         "page": 1
     }
 
-    max_price = parse_max_price(data["budget"])
-
+    max_price = parse_max_price(data.get("budget", ""))
     if max_price:
         params["price_max"] = max_price
+
+    # Год выпуска
+    year = data.get("year", "").strip()
+    years = re.findall(r"\d{4}", year)
+
+    if len(years) >= 2:
+        params["params[164669]"] = f"{years[0]}-{years[1]}"
+    elif len(years) == 1:
+        params["params[164669]"] = years[0]
+
+    # Максимальный пробег
+    mileage = data.get("mileage", "").strip()
+    numbers = re.findall(r"\d+", mileage)
+
+    if numbers:
+        params["params[2687]"] = f"-{''.join(numbers)}"
+
+    logging.info("Avito search parameters: %s", params)
 
     async with httpx.AsyncClient(timeout=120) as client:
         response = await client.get(
