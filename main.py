@@ -361,7 +361,7 @@ async def chat(request: Request):
 
         step, answers = await get_user_state(chat_id)
 
-                if step == "results":
+            if step == "results":
             if message.lower() in ["/more", "показать ещё", "показать еще"]:
                 page = answers.get("page", 1) + 1
                 answers["page"] = page
