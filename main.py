@@ -151,14 +151,14 @@ def city_slug(city):
 
 
 
-async def search_avito(data):
+async def search_avito(data, page=1):
     query = f"{data['brand']} {data['model']}".strip()
 
     params = {
         "q": query,
         "location": city_slug(data["city"]),
         "category": "avtomobili",
-        "page": 1
+        "page": page
     }
 
     max_price = parse_max_price(data.get("budget", ""))
