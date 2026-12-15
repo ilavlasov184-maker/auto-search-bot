@@ -206,11 +206,19 @@ async def show_listings(chat_id, data, page=1):
         )
         return
 
-    await send_message(
-        chat_id,
-        f"Нашёл {result.get('total', len(listings))} объявлений. "
-        f"Показываю первые {min(5, len(listings))}:"
-    )
+       if page == 1:
+        await send_message(
+            chat_id,
+            f"Нашёл {result.get('total', len(listings))} объявлений. "
+            f"Показываю первые {min(5, len(listings))}:"
+        )
+    else:
+        await send_message(
+            chat_id,
+            f"Страница {page}. Показываю следующие {len(listings[:5])} объявлений:"
+        )
+
+    for item in listings[:5]:
 
     for item in listings[:5]:
         title = item.get("title", "Автомобиль")
