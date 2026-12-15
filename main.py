@@ -164,7 +164,7 @@ async def search_avito(data, page=1):
 
     params = {
         "q": query,
-        "location": city_slug(data["city"]),
+        "location": data["city"].strip(),
         "category": "avtomobili",
         "page": page
     }
